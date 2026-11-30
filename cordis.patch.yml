@@ -34,6 +34,19 @@
         # memory. Raise these only when a model legitimately returns bigger files.
         maxImageBytes: 67108864
         maxVideoBytes: 536870912
+        # Reference-image caps. maxInputBytes bounds the raw file read from
+        # image_paths; maxInputDataUrlChars bounds the encoded data URL the
+        # service receives (measured: ~86k characters are accepted, 110k+ are
+        # rejected with a 400). Refusing locally costs nothing; a rejection
+        # after the fact costs a billed round trip.
+        maxInputBytes: 8388608
+        maxInputDataUrlChars: 100000
+        # Rewrite non-ASCII characters in a name_prefix to "_" so downstream
+        # tools (OpenCV's Windows build, for one) can open the saved file.
+        asciiStems: false
+        # Optional size allow-list. Empty means no local check; when set, a
+        # requested size outside the list is rejected before any request.
+        allowedSizes: []
         # Operational fallback for the output directory, used only when the
         # session directory is unavailable. Leave empty for the session directory.
         outputDir: ""

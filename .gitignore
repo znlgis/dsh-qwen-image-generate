@@ -6,3 +6,4 @@ npm-debug.log*
 .env.*
 qwen-images/
 qwen-videos/
+tmp-e2e/

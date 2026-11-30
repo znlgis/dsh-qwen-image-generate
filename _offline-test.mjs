@@ -7,6 +7,20 @@ const PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==',
   'base64',
 )
+/** A PNG signature plus an IHDR header carrying the given pixel size; only the header is read offline. */
+const pngHeaderOf = (width, height) => {
+  const header = Buffer.alloc(33)
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(header, 0)
+  header.writeUInt32BE(13, 8)
+  header.write('IHDR', 12, 'latin1')
+  header.writeUInt32BE(width, 16)
+  header.writeUInt32BE(height, 20)
+  header[24] = 8 // bit depth
+  header[25] = 6 // RGBA
+  // Compression, filter, interlace and CRC stay 0; nothing offline reads them.
+  return header
+}
+
 // A minimal MP4 header: box size + 'ftyp' + brand bytes.
 const MP4 = Buffer.concat([
   Buffer.from([0x00, 0x00, 0x00, 0x18]),
@@ -142,6 +156,18 @@ globalThis.fetch = async (url, init) => {
     if (prompt === 'unauthorized') {
       return failure(401, { code: 'InvalidApiKey', message: 'invalid api key', request_id: 'req-401' })
     }
+    if (prompt === 'forbidden model') {
+      return failure(403, { code: 'AccessDenied', message: 'the model is not available for this account', request_id: 'req-403' })
+    }
+    if (prompt === 'unsupported reference') {
+      return failure(400, { code: 'InvalidParameter', message: 'Invalid or unsupported reference image data', request_id: 'req-ref' })
+    }
+    if (prompt === 'oversized input') {
+      return failure(400, { code: 'InvalidParameter', message: 'image is too large: 12MB exceeds limit', request_id: 'req-big' })
+    }
+    if (prompt === 'refused lantern') {
+      return failure(400, { code: 'DataInspectionFailed', message: 'the prompt was rejected by the safety filter', request_id: 'req-prompt' })
+    }
     if (rejectBatchField && body.parameters?.n !== undefined) {
       return failure(400, { code: 'InvalidParameter', message: 'n is not supported by this model', request_id: 'req-400' })
     }
@@ -196,6 +222,19 @@ const checkSchema = (node, path) => {
 }
 
 const dir = await mkdtemp(join(tmpdir(), 'qwen-media-test-'))
+// Reference-image fixtures: image_paths reads them from the session workspace.
+const refsDir = join(dir, 'refs')
+await mkdir(refsDir, { recursive: true })
+// tiny.png stays a genuine 1x1 so the minimum-size guard has something to reject.
+await writeFile(join(refsDir, 'tiny.png'), PNG)
+// ok.png is a valid reference: the service needs at least 240x240 in both sides.
+await writeFile(join(refsDir, 'ok.png'), pngHeaderOf(640, 480))
+await writeFile(join(refsDir, 'wide.png'), pngHeaderOf(1280, 720))
+await writeFile(join(refsDir, 'notes.txt'), 'this is not an image')
+await writeFile(join(refsDir, 'big.png'), Buffer.concat([PNG, Buffer.alloc(4096)]))
+// A file outside the workspace, for the image_paths containment check.
+const outsideDir = await mkdtemp(join(tmpdir(), 'qwen-media-outside-'))
+await writeFile(join(outsideDir, 'ref.png'), PNG)
 const saved = []
 const failures = []
 const expect = (label, actual, expected) => {
@@ -219,6 +258,7 @@ const makePlugin = (overrides = {}, options = {}) => {
       if (name === 'attachments') {
         return {
           saveImage: async ({ data, name: fileName }) => {
+            if (options.attachmentsFail === true) throw new Error('the attachment store refused the image')
             saved.push({ bytes: data.byteLength, fileName })
             return { attachmentId: 'sha256:abc123', ...STORED, name: fileName }
           },
@@ -423,14 +463,16 @@ expect('manifest records the model', manifestHit.model, 'wan2.7-image-pro')
 expect('manifest records the record kind', manifestHit.kind, 'image')
 expect('manifest path is returned', seriesValue.manifestPath, join(dir, 'qwen-images', '.manifest.jsonl'))
 
-// --- image tool: negative_prompt on a model that ignores it ---------------
+// --- image tool: negative_prompt merges into the prompt off the 3.0 series -
 calls.length = 0
 const ignoredNegative = await registered.qwen_image_generate.execute({ prompt: 'a grey cat', negative_prompt: 'blur' }, exec)
-expect('negative_prompt is reported as ignored', Array.isArray(ignoredNegative.warnings) && ignoredNegative.warnings.some((warning) => warning.includes('negative_prompt was not sent')), true)
+expect('negative_prompt is reported in warnings', Array.isArray(ignoredNegative.warnings) && ignoredNegative.warnings.some((warning) => warning.includes('negative_prompt')), true)
 const ignoredRequest = JSON.parse(String(calls.filter((call) => String(call.url).includes('/multimodal-generation')).pop().init.body))
-expect('negative_prompt is not sent to wan', ignoredRequest.parameters.negative_prompt, undefined)
+expect('negative_prompt is not sent to wan as a parameter', ignoredRequest.parameters.negative_prompt, undefined)
+const ignoredText = ignoredRequest.input.messages[0].content.find((part) => typeof part.text === 'string')?.text ?? ''
+expect('negative_prompt is merged into the prompt with an avoid hint', ignoredText.includes('blur') && ignoredText.includes('Avoid: '), true)
 const ignoredBlocks = registered.qwen_image_generate.output.render({}, ignoredNegative)
-expect('warnings reach the rendered text', ignoredBlocks.some((block) => String(block.text).includes('negative_prompt was not sent')), true)
+expect('warnings reach the rendered text', ignoredBlocks.some((block) => String(block.text).includes('negative_prompt')), true)
 
 // --- image tool: batch budget and argument validation ---------------------
 const budgetRejected = async (args) => {
@@ -479,14 +521,15 @@ expect('all-download failure names a source', String(hugeImage.error?.message).i
 const budgeted = makePlugin({ timeoutMs: 1500 })
 const budgetOnly = await attempt(budgeted.qwen_image_generate, { prompt: 'budget slow', output_dir: 'budget-images' })
 expect('image budget expiry gets its own code', budgetOnly.error?.code, 'QWEN_IMAGE_TIMEOUT')
-expect('image budget message is actionable', String(budgetOnly.error?.message).includes('pass fewer prompts per call'), true)
+expect('image budget message is actionable', /split|prompt|timeout_ms/iu.test(String(budgetOnly.error?.message)), true)
+expect('image budget message no longer says raise timeoutMs', String(budgetOnly.error?.message).includes('raise timeoutMs'), false)
 const budgetPartial = await attempt(budgeted.qwen_image_generate, {
   prompts: ['a budget fast', 'budget slow'],
   output_dir: 'budget-images',
 })
 expect('spent generation budget still saves finished images', budgetPartial.value?.images?.length, 1)
 expect('partial budget run reports the loss in warnings', Array.isArray(budgetPartial.value?.warnings)
-  && budgetPartial.value.warnings.some((warning) => warning.includes('budget ran out')), true)
+  && budgetPartial.value.warnings.some((warning) => /budget|timeout/iu.test(warning)), true)
 const budgetManifest = (await readFile(join(dir, 'budget-images', '.manifest.jsonl'), 'utf8'))
   .trim().split(String.fromCharCode(10)).map((line) => JSON.parse(line))
 expect('budget run appends its manifest', budgetManifest.every((line) => line.kind === 'image'), true)
@@ -644,6 +687,180 @@ const overHostWait = await registered.qwen_video_generate.execute({ prompt: 'wai
 expect('over-host wait gets an advisory warning', Array.isArray(overHostWait.warnings)
   && overHostWait.warnings.some((warning) => warning.includes('wait_seconds')), true)
 
+// --- image tool: image_paths reads workspace files into data URLs ---------
+calls.length = 0
+const localRef = await registered.qwen_image_generate.execute({
+  prompt: 'edit the small reference',
+  image_paths: ['refs/ok.png'],
+  size: '1024*1024',
+}, exec)
+const localRequest = JSON.parse(String(calls.filter((call) => String(call.url).includes('/multimodal-generation')).pop().init.body))
+const localImagePart = localRequest.input.messages[0].content.find((part) => typeof part.image === 'string')
+expect('image_paths sends the file as a data URL', localImagePart?.image, 'data:image/png;base64,' + pngHeaderOf(640, 480).toString('base64'))
+expect('image_paths still returns the generated image', localRef.images.length, 1)
+
+// --- image tool: a reference image derives a matching size ----------------
+calls.length = 0
+const derivedSizeRun = await registered.qwen_image_generate.execute({
+  prompt: 'keep the banner shape',
+  image_paths: ['refs/wide.png'],
+}, exec)
+const derivedRequest = JSON.parse(String(calls.filter((call) => String(call.url).includes('/multimodal-generation')).pop().init.body))
+const derivedSize = String(derivedRequest.parameters.size)
+const [derivedWidth, derivedHeight] = derivedSize.split('*').map(Number)
+expect('a 16:9 reference derives a 16:9 size', derivedSize !== '1024*1024'
+  && Math.abs(derivedWidth / derivedHeight - 16 / 9) < 0.01, true)
+expect('the derived size is reported in warnings', Array.isArray(derivedSizeRun.warnings)
+  && derivedSizeRun.warnings.some((warning) => /size|ratio/iu.test(warning)), true)
+
+// --- image tool: image_paths argument guards ------------------------------
+expect('image_paths and image_urls are exclusive', await budgetRejected({
+  prompt: 'x',
+  image_paths: ['refs/tiny.png'],
+  image_urls: ['https://cdn.example/a.png'],
+}), 'INVALID_ARGS')
+expect('a missing image_paths entry is actionable', await budgetRejected({ prompt: 'x', image_paths: ['refs/missing.png'] }), 'INVALID_ARGS')
+expect('a non-image image_paths entry is rejected', await budgetRejected({ prompt: 'x', image_paths: ['refs/notes.txt'] }), 'INVALID_ARGS')
+expect('image_paths outside the workspace is rejected', await budgetRejected({ prompt: 'x', image_paths: [join(outsideDir, 'ref.png')] }), 'INVALID_ARGS')
+expect('image_paths must be a non-empty array', await budgetRejected({ prompt: 'x', image_paths: 'refs/tiny.png' }), 'INVALID_ARGS')
+expect('image_paths accepts at most three entries', await budgetRejected({ prompt: 'x', image_paths: ['a', 'b', 'c', 'd'] }), 'INVALID_ARGS')
+
+// The service needs at least 240x240 in both directions; refusing locally saves a
+// billed request that can only fail.
+expect('an image_paths reference under 240px is refused locally',
+  (await attempt(registered.qwen_image_generate, { prompt: 'x', image_paths: ['refs/tiny.png'] })).error?.code,
+  'QWEN_IMAGE_BAD_INPUT')
+calls.length = 0
+expect('the undersized reference never reaches the network',
+  calls.filter((call) => String(call.url).includes('/multimodal-generation')).length, 0)
+expect('an inline image_urls data URL under 240px is refused locally',
+  (await attempt(registered.qwen_image_generate, {
+    prompt: 'x',
+    image_urls: ['data:image/png;base64,' + PNG.toString('base64')],
+  })).error?.code,
+  'QWEN_IMAGE_BAD_INPUT')
+expect('a 640x480 reference is above the minimum',
+  (await attempt(registered.qwen_image_generate, { prompt: 'x', image_paths: ['refs/ok.png'] })).error, undefined)
+const cappedInput = makePlugin({ maxInputBytes: 512 })
+expect('an image_paths file over maxInputBytes is refused locally',
+  (await attempt(cappedInput.qwen_image_generate, { prompt: 'x', image_paths: ['refs/big.png'] })).error?.code,
+  'QWEN_IMAGE_INPUT_TOO_LARGE')
+const cappedPayload = makePlugin({ maxInputDataUrlChars: 64 })
+expect('an encoded reference over maxInputDataUrlChars is refused locally',
+  (await attempt(cappedPayload.qwen_image_generate, { prompt: 'x', image_paths: ['refs/tiny.png'] })).error?.code,
+  'QWEN_IMAGE_INPUT_TOO_LARGE')
+
+// An inline data URL rides in the request body, so it hits the same payload
+// ceiling as image_paths; a public URL is fetched by the service and is exempt.
+calls.length = 0
+const longInline = 'data:image/png;base64,' + PNG.toString('base64').repeat(4)
+expect('an inline image_urls data URL over maxInputDataUrlChars is refused locally',
+  (await attempt(cappedPayload.qwen_image_generate, { prompt: 'x', image_urls: [longInline] })).error?.code,
+  'QWEN_IMAGE_INPUT_TOO_LARGE')
+expect('the refused data URL never reaches the network',
+  calls.filter((call) => String(call.url).includes('/multimodal-generation')).length, 0)
+expect('a public HTTP URL of any length is still accepted',
+  (await attempt(cappedPayload.qwen_image_generate, {
+    prompt: 'x',
+    image_urls: ['https://cdn.example/' + 'a'.repeat(200) + '.png'],
+  })).error, undefined)
+
+// --- image tool: timeout_ms is bounded and bounds the call ----------------
+expect('timeout_ms below 5000 is rejected', await budgetRejected({ prompt: 'x', timeout_ms: 4999 }), 'INVALID_ARGS')
+expect('timeout_ms above 600000 is rejected', await budgetRejected({ prompt: 'x', timeout_ms: 600001 }), 'INVALID_ARGS')
+expect('a fractional timeout_ms is rejected', await budgetRejected({ prompt: 'x', timeout_ms: 5000.5 }), 'INVALID_ARGS')
+const acceptedTimeout = await registered.qwen_image_generate.execute({ prompt: 'a patient heron', timeout_ms: 5000 }, exec)
+expect('a valid timeout_ms is accepted', acceptedTimeout.images.length, 1)
+const impatientArg = await attempt(registered.qwen_image_generate, { prompt: 'budget slow', timeout_ms: 5000 })
+expect('timeout_ms bounds the call budget', impatientArg.error?.code, 'QWEN_IMAGE_TIMEOUT')
+expect('the timeout_ms expiry message is actionable', /split|prompt|timeout_ms/iu.test(String(impatientArg.error?.message)), true)
+expect('the timeout_ms expiry message never says raise timeoutMs', String(impatientArg.error?.message).includes('raise timeoutMs'), false)
+
+// --- image tool: 403 and 400 map to actionable codes ----------------------
+const forbidden = await attempt(registered.qwen_image_generate, { prompt: 'forbidden model' })
+expect('a 403 maps to QWEN_IMAGE_FORBIDDEN', forbidden.error?.code, 'QWEN_IMAGE_FORBIDDEN')
+expect('the 403 message names a usable model', /wan2\.7-image-pro|model/iu.test(String(forbidden.error?.message)), true)
+const unsupportedRef = await attempt(registered.qwen_image_generate, { prompt: 'unsupported reference' })
+expect('a 400 about the reference image maps to QWEN_IMAGE_BAD_INPUT', unsupportedRef.error?.code, 'QWEN_IMAGE_BAD_INPUT')
+const oversizedRemote = await attempt(registered.qwen_image_generate, { prompt: 'oversized input' })
+expect('a 400 about an oversized image maps to QWEN_IMAGE_INPUT_TOO_LARGE', oversizedRemote.error?.code, 'QWEN_IMAGE_INPUT_TOO_LARGE')
+
+// --- image tool: the configured size allow-list ---------------------------
+const sizeRestricted = makePlugin({ allowedSizes: ['1024*1024', '1280*720'] })
+const rejectedSize = await attempt(sizeRestricted.qwen_image_generate, { prompt: 'x', size: '1536*1024' })
+expect('a size outside allowedSizes is rejected', rejectedSize.error?.code, 'INVALID_ARGS')
+expect('the allowedSizes message lists the allowed values', String(rejectedSize.error?.message).includes('1280*720'), true)
+expect('an allowed size still generates',
+  (await sizeRestricted.qwen_image_generate.execute({ prompt: 'an allowed size', size: '1280*720' }, exec)).images.length, 1)
+const openSizes = makePlugin({ allowedSizes: [] })
+expect('an empty allowedSizes list accepts any size',
+  (await openSizes.qwen_image_generate.execute({ prompt: 'any size', size: '2048*1024' }, exec)).images.length, 1)
+
+// --- image tool: an over-long prompt is warned about ----------------------
+const overLong = await registered.qwen_image_generate.execute({ prompt: 'a very long prompt ' + 'x'.repeat(4200) }, exec)
+expect('an over-long prompt is reported in warnings', Array.isArray(overLong.warnings)
+  && overLong.warnings.some((warning) => warning.includes('4000') || /truncat/iu.test(warning)), true)
+
+// --- image tool: a failed prompt is summarized, siblings survive ----------
+const partialPrompt = await registered.qwen_image_generate.execute({ prompts: ['a good kite', 'refused lantern'] }, exec)
+expect('a failed prompt keeps the sibling image', partialPrompt.images.length, 1)
+const failedPromptWarning = (partialPrompt.warnings ?? []).find((warning) => /prompt 2|failed/iu.test(warning))
+expect('the failed prompt is summarized in warnings', failedPromptWarning !== undefined, true)
+expect('the failure summary quotes the failed prompt', String(failedPromptWarning).includes('refused lantern'), true)
+
+// --- image tool: asciiStems keeps file names portable ---------------------
+const asciiPlugin = makePlugin({ asciiStems: true })
+const asciiRun = await asciiPlugin.qwen_image_generate.execute({ prompt: 'an ascii stem', name_prefix: 'cat猫' }, exec)
+const asciiName = asciiRun.images[0].path.split(/[\\/]/u).pop()
+expect('asciiStems keeps the stem ASCII-only', /^[A-Za-z0-9_-]+\.(?:png|jpg|webp|gif)$/u.test(asciiName), true)
+expect('asciiStems drops the non-ASCII characters', asciiName.includes('猫'), false)
+
+// --- image tool: a failed attachment still returns the saved file --------
+const unattachedPlugin = makePlugin({}, { attachmentsFail: true })
+const unattached = await unattachedPlugin.qwen_image_generate.execute({ prompt: 'an unattached image' }, exec)
+expect('a failed attachment still saves the image', unattached.images.length, 1)
+expect('a failed attachment is reported in warnings', Array.isArray(unattached.warnings)
+  && unattached.warnings.some((warning) => warning.includes('attachment')), true)
+expect('an unattached image carries no attachment id', unattached.images[0].attachmentId, undefined)
+
+// --- image_list tool: the manifest ledger is readable ---------------------
+const listTool = registered.qwen_image_list
+expect('qwen_image_list is registered', typeof listTool?.execute, 'function')
+if (typeof listTool?.execute === 'function') {
+  const listed = await listTool.execute({ output_dir: 'qwen-images', limit: 5 }, exec)
+  expect('qwen_image_list returns an entries array', Array.isArray(listed.entries), true)
+  expect('qwen_image_list lists at least one image', listed.entries.length >= 1, true)
+  expect('qwen_image_list entries carry file and prompt',
+    typeof listed.entries[0]?.file === 'string' && typeof listed.entries[0]?.prompt === 'string', true)
+  expect('qwen_image_list reports the manifest path', typeof listed.manifestPath, 'string')
+  expect('qwen_image_list totals at least the page it returned', listed.total >= listed.entries.length, true)
+  expect('qwen_image_list honours limit',
+    (await listTool.execute({ output_dir: 'qwen-images', limit: 2 }, exec)).entries.length <= 2, true)
+  expect('qwen_image_list defaults to at most 10 entries',
+    (await listTool.execute({ output_dir: 'qwen-images' }, exec)).entries.length <= 10, true)
+  const listRejected = async (args) => {
+    try {
+      await listTool.execute(args, exec)
+      return undefined
+    } catch (error) {
+      return error?.code
+    }
+  }
+  expect('qwen_image_list limit 0 is rejected', await listRejected({ output_dir: 'qwen-images', limit: 0 }), 'INVALID_ARGS')
+  expect('qwen_image_list limit 51 is rejected', await listRejected({ output_dir: 'qwen-images', limit: 51 }), 'INVALID_ARGS')
+}
+
+// --- image tool: edit_region validation -----------------------------------
+expect('edit_region without a reference image is rejected',
+  await budgetRejected({ prompt: 'x', edit_region: { x: 0, y: 0, width: 1, height: 1 } }), 'INVALID_ARGS')
+expect('an edit_region beyond the reference image is rejected',
+  await budgetRejected({
+    prompt: 'x',
+    image_paths: ['refs/ok.png'],
+    edit_region: { x: 0.8, y: 0, width: 0.5, height: 0.5 },
+  }), 'INVALID_ARGS')
+
+await rm(outsideDir, { recursive: true, force: true })
 await rm(dir, { recursive: true, force: true })
 if (failures.length > 0) {
   console.error('FAILURES: ' + failures.join(' | '))

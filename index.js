@@ -57,6 +57,45 @@ const DEFAULT_VIDEO_POLL_INTERVAL_MS = 5_000
 const DEFAULT_VIDEO_WAIT_MS = 90_000
 const DEFAULT_SIZE = '1024*1024'
 /**
+ * Raw-byte ceiling for one reference image read through `image_paths`. Reading is
+ * cheap; the real ceiling is the encoded payload the service accepts, which is
+ * enforced separately by `maxInputDataUrlChars`.
+ */
+const DEFAULT_MAX_INPUT_BYTES = 8 * 1024 * 1024
+/**
+ * Ceiling for one reference data URL, in characters of the full `data:` string.
+ * Measured against the Token Plan endpoint: payloads around 86k characters are
+ * accepted, payloads at 110k and above come back as "Invalid or unsupported
+ * reference image data" or as a failed download of the data URL. The default
+ * keeps a margin under the observed cliff so a doomed request is refused here
+ * instead of after a billed round trip.
+ */
+const DEFAULT_MAX_INPUT_DATA_URL_CHARS = 100_000
+/**
+ * Smallest reference image side the endpoint accepts. Observed on
+ * wan2.7-image-pro: a 1x1 PNG comes back as a 400 "resolution must be at least
+ * 240x240". A reference below this cannot succeed, so it is refused locally and
+ * the billed round trip is saved.
+ */
+const MIN_REFERENCE_SIDE = 240
+/**
+ * Documented output sizes, ordered so a caller that only knows the reference
+ * image gets a same-shape answer instead of the square default.
+ */
+const SIZE_PRESETS = [
+  '1024*1024',
+  '1536*1024',
+  '1024*1536',
+  '1280*720',
+  '720*1280',
+  '1152*864',
+  '864*1152',
+  '1536*864',
+  '864*1536',
+  '2048*1024',
+  '1024*2048',
+]
+/**
  * Whole-call budget for one image request batch. Kept under the host's default
  * 120 s per-call timeout: a budget the host outlives means the call is killed
  * before this plugin can report anything, and a synchronous image request has
@@ -87,6 +126,14 @@ const VIDEO_SUBMIT_BUDGET_MS = 60_000
 const HOST_DEFAULT_TIMEOUT_MS = 120_000
 /** Hard cap on images one call may produce, whatever the parameter shape. */
 const MAX_IMAGES_PER_CALL = 6
+/**
+ * Prompt length the Service documents as truncatable. Past this the caller gets a
+ * warning instead of a silent cut.
+ */
+const MAX_PROMPT_CHARS = 4_000
+/** Provider words that point at the reference image instead of the prompt itself. */
+const INPUT_IMAGE_PATTERN = /(?:image|img|data ?url|base64|reference|input)/iu
+const INPUT_TOO_LARGE_PATTERN = /(?:too large|exceed|over\s+(?:the\s+)?(?:size|limit|max)|payload too large|maximum size)/iu
 /** Attempts (including the first) for one retryable image request or download. */
 const MAX_IMAGE_ATTEMPTS = 3
 /** First retry delay; doubles per attempt and honours a Retry-After hint. */
@@ -168,7 +215,29 @@ function resolveConfig(raw) {
     timeoutMs: positive(config.timeoutMs, DEFAULT_TIMEOUT_MS),
     maxImageBytes: positive(config.maxImageBytes, DEFAULT_MAX_IMAGE_BYTES),
     maxVideoBytes: positive(config.maxVideoBytes, DEFAULT_MAX_VIDEO_BYTES),
+    maxInputBytes: positive(config.maxInputBytes, DEFAULT_MAX_INPUT_BYTES),
+    maxInputDataUrlChars: positive(config.maxInputDataUrlChars, DEFAULT_MAX_INPUT_DATA_URL_CHARS),
+    asciiStems: config.asciiStems === true,
+    allowedSizes: Array.isArray(config.allowedSizes)
+      ? config.allowedSizes.filter((entry) => typeof entry === 'string' && entry.trim() !== '').map((entry) => entry.trim())
+      : [],
   }
+}
+
+/**
+ * Classify a 400 from the generation endpoint. The service collapses several
+ * unrelated causes into one status, so the provider sentence is the only signal:
+ * a reference image the service cannot read is a different fix (shrink or host
+ * it) from a prompt or size it will never accept (change the request).
+ */
+function classifyBadRequest(detail, error, status) {
+  if (status !== 400) return error
+  const message = String(detail ?? '')
+  if (INPUT_IMAGE_PATTERN.test(message)) {
+    if (INPUT_TOO_LARGE_PATTERN.test(message)) return new QwenImageError(error.message, 'QWEN_IMAGE_INPUT_TOO_LARGE', 400)
+    return new QwenImageError(error.message, 'QWEN_IMAGE_BAD_INPUT', 400)
+  }
+  return error
 }
 
 /** A failure the model can act on, carrying a stable code for the tool result. */
@@ -253,10 +322,18 @@ function providerMessage(text, status) {
 
 /** Call the generation endpoint and return the parsed body. */
 async function requestGeneration(options) {
-  const { baseUrl, apiKey, model, prompt, size, count, negativePrompt, seed, watermark, promptExtend, images, signal } = options
+  const { baseUrl, apiKey, model, prompt, size, count, negativePrompt, seed, watermark, promptExtend, images, editRegion, signal } = options
   const content = []
   for (const image of images ?? []) content.push({ image })
-  content.push({ text: prompt })
+  // The endpoint has no region parameter, so a region-limited edit is expressed in
+  // the prompt: the model is the only consumer of the coordinates.
+  const region = editRegion === undefined
+    ? ''
+    : String.fromCharCode(10) + 'Only change the rectangular region x=' + editRegion.x.toFixed(3)
+      + ', y=' + editRegion.y.toFixed(3) + ', width=' + editRegion.width.toFixed(3)
+      + ', height=' + editRegion.height.toFixed(3)
+      + ' (fractions of the image, origin at the top-left). Leave everything outside that region exactly as it is.'
+  content.push({ text: prompt + region })
   const parameters = {}
   if (size !== undefined) parameters.size = size
   // Only state a multi-image count: the field's name and support differ across
@@ -294,14 +371,26 @@ async function requestGeneration(options) {
   const text = await response.text()
   if (!response.ok) {
     const detail = providerMessage(text, response.status)
-    const hint = response.status === 401 || response.status === 403
-      ? ' — the API key is missing, expired, or not authorized for this model'
-      : response.status === 429
-        ? ' — the plan rate limit was reached; retry later'
-        : response.status === 400
-          ? ' — the model, size, or prompt was rejected'
-          : ''
-    throw new QwenImageError(`the image request was refused: ${detail}${hint}`, 'QWEN_IMAGE_REQUEST_FAILED', response.status)
+    if (response.status === 401 || response.status === 403) {
+      throw new QwenImageError(
+        'the image request was refused: ' + detail
+          + ' — the API key is missing or expired, or this account is not entitled to the model; '
+          + 'generation works with one of: ' + KNOWN_MODELS.join(', ')
+          + ' (a 403 for one model alone means the plan does not include it)',
+        'QWEN_IMAGE_FORBIDDEN',
+        response.status,
+      )
+    }
+    if (response.status === 429) {
+      throw new QwenImageError('the image request was refused: ' + detail + ' — the plan rate limit was reached; retry later', 'QWEN_IMAGE_REQUEST_FAILED', 429)
+    }
+    // Classify on the provider's own sentence: the wrapper below always mentions
+    // "image", so matching against it would route every 400 to the input branch.
+    throw classifyBadRequest(detail, new QwenImageError(
+      'the image request was refused: ' + detail + ' — the model, size, prompt, or a reference image was rejected',
+      'QWEN_IMAGE_REQUEST_FAILED',
+      response.status,
+    ), response.status)
   }
   try {
     return JSON.parse(text)
@@ -405,6 +494,124 @@ function sniffMediaType(data) {
   if (at(0, [0x47, 0x49, 0x46, 0x38])) return 'image/gif'
   if (at(0, [0x52, 0x49, 0x46, 0x46]) && at(8, [0x57, 0x45, 0x42, 0x50])) return 'image/webp'
   return undefined
+}
+
+/**
+ * Pixel dimensions of a PNG, JPEG, WebP or GIF buffer, read from the container
+ * header. Used only to derive a same-shape output size, so an unparsable header
+ * is reported as "unknown" rather than failing the call.
+ */
+function imageDimensionsOf(data) {
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength)
+  const at = (offset, bytes) => bytes.every((value, index) => data[offset + index] === value)
+  try {
+    // PNG: IHDR is the first chunk, width then height as big-endian u32.
+    if (at(0, [0x89, 0x50, 0x4e, 0x47])) {
+      return { width: view.getUint32(16), height: view.getUint32(20) }
+    }
+    // GIF: logical screen descriptor, little-endian u16 pair.
+    if (at(0, [0x47, 0x49, 0x46, 0x38])) {
+      return { width: view.getUint16(6, true), height: view.getUint16(8, true) }
+    }
+    // WebP: VP8X carries canvas size minus one in 24-bit fields.
+    if (at(0, [0x52, 0x49, 0x46, 0x46]) && at(8, [0x57, 0x45, 0x42, 0x50])) {
+      if (at(12, [0x56, 0x50, 0x38, 0x58])) {
+        const width = 1 + (data[24] | (data[25] << 8) | (data[26] << 16))
+        const height = 1 + (data[27] | (data[28] << 8) | (data[29] << 16))
+        return { width, height }
+      }
+      if (at(12, [0x56, 0x50, 0x38, 0x20])) {
+        const width = view.getUint16(26, true) & 0x3fff
+        const height = view.getUint16(28, true) & 0x3fff
+        return { width, height }
+      }
+      if (at(12, [0x56, 0x50, 0x38, 0x4c])) {
+        const width = 1 + (data[21] | ((data[22] & 0x3f) << 8))
+        const height = 1 + ((data[22] >> 6) | (data[23] << 2) | ((data[24] & 0x0f) << 10))
+        return { width, height }
+      }
+      return undefined
+    }
+    // JPEG: walk the marker segments to the first SOFn frame header.
+    if (at(0, [0xff, 0xd8, 0xff])) {
+      let offset = 2
+      while (offset + 9 < data.byteLength) {
+        if (data[offset] !== 0xff) {
+          offset += 1
+          continue
+        }
+        const marker = data[offset + 1]
+        if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+          offset += 2
+          continue
+        }
+        const length = view.getUint16(offset + 2)
+        const isFrame = marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc
+        if (isFrame) {
+          return { width: view.getUint16(offset + 7), height: view.getUint16(offset + 5) }
+        }
+        offset += 2 + length
+      }
+    }
+  } catch {
+    // A truncated header reads as unknown size; the size stays at its default.
+  }
+  return undefined
+}
+
+/** The `width*height` preset sharing the reference image's shape most closely. */
+function sizeForShape(width, height) {
+  if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) return undefined
+  const ratio = width / height
+  let best
+  let bestDistance = Infinity
+  for (const preset of SIZE_PRESETS) {
+    const [presetWidth, presetHeight] = preset.split('*').map(Number)
+    const distance = Math.abs(Math.log((presetWidth / presetHeight) / ratio))
+    if (distance < bestDistance) {
+      bestDistance = distance
+      best = preset
+    }
+  }
+  // Beyond roughly 4% shape error the "same shape" claim would be a lie; let the
+  // caller keep the configured default instead of silently cropping its input.
+  return bestDistance <= Math.log(1.04) ? best : undefined
+}
+
+/** The error for a reference image that is valid but too small to be accepted. */
+function tooSmallError(label, dimensions) {
+  return new QwenImageError(
+    'reference image ' + label + ' is ' + dimensions.width + 'x' + dimensions.height + 'px; the service needs at least '
+      + MIN_REFERENCE_SIDE + 'x' + MIN_REFERENCE_SIDE + 'px in both directions, so enlarge or re-export it before editing',
+    'QWEN_IMAGE_BAD_INPUT',
+  )
+}
+
+/**
+ * Dimensions of an inline data URL, read from a bounded prefix of its decoded
+ * payload. Only the header matters, so a long base64 body is never fully decoded.
+ * An unsupported or truncated payload reads as `undefined` and skips the check
+ * instead of rejecting a request the service might accept.
+ */
+function dataUrlDimensions(url) {
+  const comma = url.indexOf(',')
+  if (comma === -1) return undefined
+  const header = url.slice(5, comma).toLowerCase()
+  if (!header.includes('base64')) return undefined
+  const payload = url.slice(comma + 1)
+  // A base64 prefix must end on a quantum boundary to decode without a tail error.
+  const length = Math.min(payload.length, 400_000) - (Math.min(payload.length, 400_000) % 4)
+  try {
+    const bytes = new Uint8Array(Buffer.from(payload.slice(0, length), 'base64'))
+    return imageDimensionsOf(bytes)
+  } catch {
+    return undefined
+  }
+}
+
+/** One `data:` URL for a reference image buffer, or a locally actionable error. */
+function dataUrlOf(buffer, mediaType) {
+  return 'data:' + mediaType + ';base64,' + Buffer.from(buffer).toString('base64')
 }
 
 /** File extension for one accepted image media type. */
@@ -614,11 +821,18 @@ function isBatchCountRejected(error) {
 }
 
 /** One file-stem component: no separators, no reserved names, bounded length. */
-function sanitizeFileStem(value) {
+function sanitizeFileStem(value, asciiOnly = false) {
   const illegal = new Set(['/', ':', '*', '?', '"', '<', '>', '|', String.fromCharCode(92)])
   let cleaned = ''
   for (const character of value.normalize('NFC')) {
     const code = character.codePointAt(0)
+    // A non-ASCII stem is legal on disk but some downstream tools (OpenCV's
+    // Windows build, for one) cannot open it, so `asciiStems` trades the name
+    // for portability instead of failing later in the caller's pipeline.
+    if (asciiOnly && code > 0x7e) {
+      cleaned += '_'
+      continue
+    }
     if (code < 32 || illegal.has(character) || character.trim() === '') cleaned += '_'
     else cleaned += character
   }
@@ -648,6 +862,92 @@ async function mapSettled(items, limit, run) {
   }
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker))
   return outcomes
+}
+
+/**
+ * Turn the two reference-image arguments into data URLs the service can read.
+ * `image_urls` is passed through untouched (public URLs are downloaded by the
+ * service), except that an inline data URL is size-checked here because it rides
+ * in this request body. `image_paths` is the
+ * convenience that avoids making the caller base64 a local file by hand: the
+ * path is resolved inside the session workspace, read, sniffed, and encoded,
+ * then the encoded length is checked against the payload ceiling the service
+ * itself enforces — refusing here costs nothing, a rejection after the fact
+ * costs a billed round trip.
+ */
+async function resolveReferenceImages(options, session, config) {
+  const urls = options.images ?? []
+  const paths = options.imagePaths ?? []
+  if (urls.length > 0 && paths.length > 0) {
+    throw new ImageArgsError('pass either image_urls or image_paths, not both')
+  }
+  if (paths.length === 0) {
+    // A public URL is fetched by the service, so its length is the server's
+    // business; an inline data URL travels in this very request body and hits the
+    // same payload ceiling `image_paths` does, so it is refused here instead of
+    // after a billed round trip that comes back as an opaque "invalid reference
+    // image" 400.
+    for (const entry of urls) {
+      if (!entry.startsWith('data:')) continue
+      // The payload cap is checked before the shape: a body the service cannot
+      // even receive is the more fundamental problem, and "too large" is the more
+      // actionable message for the caller.
+      if (entry.length > config.maxInputDataUrlChars) {
+        throw new QwenImageError(
+          'image_urls entry is ' + entry.length + ' data URL characters, over the '
+            + config.maxInputDataUrlChars + '-character cap; the service rejects payloads this large'
+            + ' (resize or re-encode the image and pass image_paths, or host it at a public URL)',
+          'QWEN_IMAGE_INPUT_TOO_LARGE',
+        )
+      }
+      const dimensions = dataUrlDimensions(entry)
+      if (dimensions !== undefined && (dimensions.width < MIN_REFERENCE_SIDE || dimensions.height < MIN_REFERENCE_SIDE)) {
+        throw tooSmallError('(image_urls data URL)', dimensions)
+      }
+    }
+    return { images: urls.length === 0 ? undefined : urls, sizes: [], derived: false }
+  }
+  const resolved = []
+  for (const entry of paths) {
+    const target = isAbsolute(entry) ? entry : resolvePath(session, entry)
+    if (!await resolvesInside(session, target)) {
+      throw new ImageArgsError('image_paths entries must stay inside the session workspace (' + session + '); got "' + entry + '"')
+    }
+    let buffer
+    try {
+      buffer = await readFile(target)
+    } catch (error) {
+      if (error?.code === 'ENOENT') throw new ImageArgsError('image_paths entry not found: "' + entry + '"')
+      throw new ImageArgsError('image_paths entry could not be read: "' + entry + '": ' + (error?.message ?? String(error)))
+    }
+    if (buffer.byteLength === 0) throw new ImageArgsError('image_paths entry is empty: "' + entry + '"')
+    if (buffer.byteLength > config.maxInputBytes) {
+      throw new QwenImageError(
+        'reference image "' + entry + '" is ' + buffer.byteLength + ' bytes, over the ' + config.maxInputBytes
+          + '-byte cap; shrink it before passing image_paths or raise maxInputBytes',
+        'QWEN_IMAGE_INPUT_TOO_LARGE',
+      )
+    }
+    const mediaType = sniffMediaType(new Uint8Array(buffer))
+    if (mediaType === undefined) {
+      throw new ImageArgsError('image_paths entry is not a PNG/JPEG/WebP/GIF image: "' + entry + '"')
+    }
+    const dataUrl = dataUrlOf(buffer, mediaType)
+    if (dataUrl.length > config.maxInputDataUrlChars) {
+      throw new QwenImageError(
+        'reference image "' + entry + '" encodes to ' + dataUrl.length + ' data URL characters, over the '
+          + config.maxInputDataUrlChars + '-character cap; the service rejects payloads this large'
+          + ' (resize the image, re-encode it smaller, or host it at a public URL and pass image_urls)',
+        'QWEN_IMAGE_INPUT_TOO_LARGE',
+      )
+    }
+    const dimensions = imageDimensionsOf(new Uint8Array(buffer))
+    if (dimensions !== undefined && (dimensions.width < MIN_REFERENCE_SIDE || dimensions.height < MIN_REFERENCE_SIDE)) {
+      throw tooSmallError('"' + entry + '"', dimensions)
+    }
+    resolved.push({ dataUrl, dimensions })
+  }
+  return { images: resolved.map((item) => item.dataUrl), sizes: resolved.map((item) => item.dimensions), derived: true }
 }
 
 /** Validate and normalize the model-supplied arguments. */
@@ -680,6 +980,12 @@ function parseArgs(args, config) {
   if (!/^[0-9]{2,5}[*][0-9]{2,5}$/u.test(size)) {
     throw new ImageArgsError('size "' + size + '" must look like 1024*1024 (width*height)')
   }
+  // An explicitly configured allow-list catches a shape the account cannot use
+  // before the request is sent; an empty list keeps every size the service may
+  // accept, which is what a new install wants.
+  if (config.allowedSizes.length > 0 && !config.allowedSizes.includes(size)) {
+    throw new ImageArgsError('size "' + size + '" is not one of the sizes this plugin allows: ' + config.allowedSizes.join(', '))
+  }
   const count = args.count === undefined ? 1 : args.count
   if (!Number.isInteger(count) || count < 1 || count > MAX_IMAGES_PER_CALL) {
     throw new ImageArgsError('count must be an integer from 1 to ' + MAX_IMAGES_PER_CALL)
@@ -700,7 +1006,7 @@ function parseArgs(args, config) {
       throw new ImageArgsError('name_prefix as an array needs one name per image (' + total + '), got ' + sourceNames.length)
     }
     namePrefixes = list.map((entry) => {
-      const stem = sanitizeFileStem(entry.trim())
+      const stem = sanitizeFileStem(entry.trim(), config.asciiStems)
       if (stem === undefined) throw new ImageArgsError('name_prefix "' + entry + '" has no usable file-name characters')
       return stem
     })
@@ -720,6 +1026,48 @@ function parseArgs(args, config) {
       throw new ImageArgsError('image_urls must be an array of 1 to 3 non-empty image URLs or data URLs')
     }
   }
+  const imagePaths = args.image_paths
+  if (imagePaths !== undefined) {
+    if (!Array.isArray(imagePaths) || imagePaths.length === 0 || imagePaths.length > 3
+      || imagePaths.some((entry) => !isNonBlankString(entry))) {
+      throw new ImageArgsError('image_paths must be an array of 1 to 3 non-empty paths inside the session workspace')
+    }
+    if (images !== undefined) throw new ImageArgsError('pass either image_urls or image_paths, not both')
+  }
+  const rawTimeout = args.timeout_ms
+  let timeoutMs
+  if (rawTimeout !== undefined) {
+    if (!Number.isInteger(rawTimeout) || rawTimeout < 5_000 || rawTimeout > 600_000) {
+      throw new ImageArgsError('timeout_ms must be an integer from 5000 to 600000 milliseconds')
+    }
+    timeoutMs = rawTimeout
+  }
+  const region = args.edit_region
+  let editRegion
+  if (region !== undefined) {
+    if (region === null || typeof region !== 'object') {
+      throw new ImageArgsError('edit_region must be an object with x, y, width, height in 0..1 fractions of the reference image')
+    }
+    const fields = ['x', 'y', 'width', 'height']
+    const numbers = {}
+    for (const field of fields) {
+      const value = region[field]
+      if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1) {
+        throw new ImageArgsError('edit_region.' + field + ' must be a number from 0 to 1')
+      }
+      numbers[field] = value
+    }
+    if (numbers.width === 0 || numbers.height === 0) {
+      throw new ImageArgsError('edit_region.width and edit_region.height must be greater than 0')
+    }
+    if (numbers.x + numbers.width > 1.0000001 || numbers.y + numbers.height > 1.0000001) {
+      throw new ImageArgsError('edit_region must stay inside the reference image: x + width and y + height must not exceed 1')
+    }
+    if (imagePaths === undefined && images === undefined) {
+      throw new ImageArgsError('edit_region needs image_paths or image_urls: there is no reference image to edit')
+    }
+    editRegion = numbers
+  }
   return {
     prompt,
     prompts,
@@ -734,6 +1082,9 @@ function parseArgs(args, config) {
     watermark: typeof args.watermark === 'boolean' ? args.watermark : undefined,
     promptExtend: typeof args.prompt_extend === 'boolean' ? args.prompt_extend : undefined,
     images: images?.map((entry) => entry.trim()),
+    imagePaths: imagePaths?.map((entry) => entry.trim()),
+    timeoutMs,
+    editRegion,
   }
 }
 
@@ -1182,7 +1533,28 @@ export function apply(ctx, rawConfig) {
         image_urls: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Input images (public URLs or data URLs) to edit instead of generating from text alone; 1 through 3.',
+          description: 'Input images (public URLs or data URLs) to edit instead of generating from text alone; 1 through 3. Prefer image_paths for a local file.',
+        },
+        image_paths: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Local reference images (1 through 3 paths inside the session workspace, PNG/JPEG/WebP/GIF) to edit instead of generating from text alone. The plugin reads and encodes them, so no manual base64 is needed. Cannot be combined with image_urls.',
+        },
+        edit_region: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['x', 'y', 'width', 'height'],
+          description: 'Limit an edit to one rectangle, given as 0-1 fractions of the reference image (origin top-left). The region is sent to the model as a prompt hint; the model still regenerates the whole frame.',
+          properties: {
+            x: { type: 'number', description: 'Left edge as a fraction of the reference width, 0 to 1.' },
+            y: { type: 'number', description: 'Top edge as a fraction of the reference height, 0 to 1.' },
+            width: { type: 'number', description: 'Region width as a fraction of the reference width, greater than 0.' },
+            height: { type: 'number', description: 'Region height as a fraction of the reference height, greater than 0.' },
+          },
+        },
+        timeout_ms: {
+          type: 'integer',
+          description: 'Budget for this one call in milliseconds, 5000 to 600000; overrides the configured timeoutMs. Values above the host per-call timeout are reported in warnings.',
         },
         seed: {
           type: 'integer',
@@ -1280,35 +1652,78 @@ export function apply(ctx, rawConfig) {
       // One call budget, minus a download reserve: a finished image must still be
       // fetched after the budget expires, because its URL is short-lived and the
       // generation was already billed.
-      const callDeadline = Date.now() + config.timeoutMs
-      const reserve = Math.min(DOWNLOAD_RESERVE_MS, Math.floor(config.timeoutMs / 4))
-      const generationTimeout = AbortSignal.timeout(Math.max(1_000, config.timeoutMs - reserve))
+      // A per-call budget the model can actually change: the configured default
+      // stays the safe one, but a slow model may be given a longer window when the
+      // host allows it. The host still owns the real ceiling, so a budget past it
+      // is warned about rather than silently accepted.
+      const budget = options.timeoutMs ?? config.timeoutMs
+      const warnings = []
+      if (budget > HOST_DEFAULT_TIMEOUT_MS) {
+        warnings.push('timeout_ms is longer than the host default per-call timeout (' + Math.round(HOST_DEFAULT_TIMEOUT_MS / 1000) + 's); if the host kills this call, split the batch instead of retrying blindly.')
+      }
+      // Local reference images become data URLs here, so the payload ceiling the
+      // service enforces is checked before a billed request is sent.
+      const reference = await resolveReferenceImages(options, await sessionDirectory(ctx, exec), config)
+      let size = options.size
+      let sizeWasDerived = false
+      if (reference.sizes.length > 0 && args.size === undefined) {
+        const shape = sizeForShape(reference.sizes[0]?.width, reference.sizes[0]?.height)
+        if (shape !== undefined && shape !== size) {
+          size = shape
+          sizeWasDerived = true
+        }
+      }
+      if (sizeWasDerived) {
+        warnings.push('size was derived from the reference image (' + size + ') so the edit keeps its shape; pass size to override.')
+      }
+      const callDeadline = Date.now() + budget
+      const reserve = Math.min(DOWNLOAD_RESERVE_MS, Math.floor(budget / 4))
+      const generationTimeout = AbortSignal.timeout(Math.max(1_000, budget - reserve))
       const signal = combineSignals(exec.signal, generationTimeout)
       const request = {
         baseUrl: config.baseUrl,
         apiKey,
         model: options.model,
-        size: options.size,
+        size,
         negativePrompt: options.negativePrompt,
         seed: options.seed,
         watermark: options.watermark,
         promptExtend: options.promptExtend,
-        images: options.images,
+        images: reference.images,
+        editRegion: options.editRegion,
         signal,
       }
-      const warnings = []
 
       // Negative prompts are a qwen-image-3.0-series parameter and the other
       // models reject unknown parameters, so the field is dropped there; report
       // that instead of letting the caller believe the constraint took effect.
+      // Models outside the qwen-image-3.0 series have no negative-prompt field and
+      // reject unknown parameters. Dropping the constraint silently would make the
+      // caller believe it took effect, so it is folded into the prompt text and the
+      // rewrite is reported.
+      let negativeMerged = false
       if (options.negativePrompt !== undefined && !options.model.startsWith('qwen-image-3.')) {
-        warnings.push('negative_prompt was not sent: only the qwen-image-3.0 series accepts it, so ' + options.model + ' ignored it - move the constraint into prompt or switch models.')
+        negativeMerged = true
+        warnings.push('negative_prompt was merged into the prompt for ' + options.model + ': only the qwen-image-3.0 series takes it as a separate field.')
       }
       if (options.negativePromptWasTrimmed) {
         warnings.push('negative_prompt was cut to its first 500 characters; shorten it so the whole constraint is sent.')
       }
 
-      const prompts = options.prompts ?? [options.prompt]
+      const mergeNegative = (text) => (negativeMerged
+        ? text + String.fromCharCode(10, 10) + 'Avoid: ' + options.negativePrompt
+        : text)
+      if (options.prompts !== undefined) {
+        for (const entry of options.prompts) {
+          if (entry.length > MAX_PROMPT_CHARS) {
+            warnings.push('a prompt is ' + entry.length + ' characters; the service may truncate it (keeping the first ~' + MAX_PROMPT_CHARS + ').')
+            break
+          }
+        }
+      } else if (options.prompt.length > MAX_PROMPT_CHARS) {
+        warnings.push('the prompt is ' + options.prompt.length + ' characters; the service may truncate it (keeping the first ~' + MAX_PROMPT_CHARS + ').')
+      }
+      const prompts = (options.prompts ?? [options.prompt]).map(mergeNegative)
       const requestOne = (prompt, count) => withImageRetry(
         () => requestGeneration({ ...request, prompt, count }),
         signal,
@@ -1346,9 +1761,14 @@ export function apply(ctx, rawConfig) {
         const outcome = batches[batchIndex]
         if (outcome.status === 'rejected') {
           const reason = outcome.reason
+          // The summary names the prompt so a batch failure is actionable without
+          // re-reading the call: which subject was lost, not just which index.
+          const summary = batches[batchIndex]?.value?.prompt ?? options.prompts?.[batchIndex] ?? ''
+          const excerpt = summary.length > 40 ? summary.slice(0, 40) + '...' : summary
           warnings.push('prompt ' + (batchIndex + 1) + ' of ' + batches.length + ' failed: ' + (isAbortError(reason)
-            ? 'the ' + Math.round(config.timeoutMs / 1000) + 's image budget ran out before the service answered; split the call or raise timeoutMs'
-            : (reason?.message ?? String(reason))))
+            ? 'the ' + Math.round(budget / 1000) + 's image budget ran out before the service answered; split the call, pass a smaller batch, or raise timeout_ms'
+            : (reason?.message ?? String(reason)))
+            + (excerpt === '' ? '' : ' — prompt "' + excerpt + '"'))
           continue
         }
         const { promptIndex, prompt, bodies } = outcome.value
@@ -1377,7 +1797,8 @@ export function apply(ctx, rawConfig) {
           // actionable, a bare timeout exception is not.
           if (generationTimeout.aborted && isAbortError(reason) && !exec.signal?.aborted) {
             throw new QwenImageError(
-              'the ' + Math.round(config.timeoutMs / 1000) + 's image budget ran out before any image arrived; pass fewer prompts per call, retry later, or raise timeoutMs',
+              'the ' + Math.round(budget / 1000) + 's image budget ran out before any image arrived; '
+                + 'split the call (fewer prompts per call), retry later, or pass a larger timeout_ms',
               'QWEN_IMAGE_TIMEOUT',
             )
           }
@@ -1440,8 +1861,10 @@ export function apply(ctx, rawConfig) {
             // Only replace the recorded type when the store reports one; the
             // saved file keeps the extension of the type it was downloaded as.
             if (isNonBlankString(ref.mediaType)) entry.mediaType = ref.mediaType
-          } catch {
-            // A refused attachment still leaves the saved file for the model to read.
+          } catch (error) {
+            // A refused attachment still leaves the saved file for the model to read,
+            // but silence would leave the caller wondering why no image block showed.
+            warnings.push('image saved to disk but could not be attached for display: ' + (error?.message ?? String(error)))
           }
         }
         if (entry.width === undefined) {
@@ -1506,6 +1929,108 @@ export function apply(ctx, rawConfig) {
           size: typeof input.size === 'string' ? input.size : config.defaultSize,
         },
       }
+    },
+  })
+
+  ctx.tools.register({
+    name: 'qwen_image_list',
+    description: 'List what qwen_image_generate already produced in an output directory: the entries of its '
+      + '.manifest.jsonl ledger (newest last), each with the file path, prompt, model and byte count. '
+      + 'Use it to rediscover earlier generations without re-reading the workspace.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        output_dir: {
+          type: 'string',
+          description: 'Directory holding the .manifest.jsonl ledger; relative paths resolve against the session directory. Defaults to qwen-images under it.',
+        },
+        limit: {
+          type: 'integer',
+          description: 'How many of the newest entries to return, 1 through 50. Defaults to 10.',
+        },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['directory', 'entries', 'total'],
+        properties: {
+          directory: { type: 'string', description: 'Directory the ledger was read from.' },
+          manifestPath: { type: 'string', description: 'Path of the ledger file.' },
+          entries: {
+            type: 'array',
+            description: 'Newest entries last, each describing one generated file.',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                kind: { type: 'string', description: 'image or video.' },
+                file: { type: 'string', description: 'Saved file path.' },
+                prompt: { type: 'string', description: 'Prompt that produced the file.' },
+                model: { type: 'string', description: 'Model that produced the file.' },
+                createdAt: { type: 'string', description: 'ISO timestamp recorded with the entry.' },
+                width: { type: 'integer', description: 'Pixel width, when recorded.' },
+                height: { type: 'integer', description: 'Pixel height, when recorded.' },
+                bytes: { type: 'integer', description: 'Saved byte size, when recorded.' },
+              },
+            },
+          },
+          total: { type: 'integer', description: 'How many entries the ledger holds in total.' },
+        },
+      },
+      render: (_args, value) => [{
+        type: 'text',
+        text: '<generatedFiles directory="' + value.directory + '" total="' + value.total + '">' + String.fromCharCode(10)
+          + (value.entries.length === 0
+            ? '(no entries)'
+            : value.entries.map((entry) => '- [' + (entry.kind ?? 'image') + '] ' + entry.file
+              + (entry.model === undefined ? '' : ' (' + entry.model + ')')).join(String.fromCharCode(10)))
+          + String.fromCharCode(10) + '</generatedFiles>',
+      }],
+      presentationMeta: (_args, value) => ({ paths: value.entries.map((entry) => entry.file) }),
+    },
+    isConcurrencySafe: () => true,
+    async execute(args, exec) {
+      const directory = await outputDirectory(ctx, config.outputDir, args?.output_dir, exec, 'qwen-images')
+      const limit = args?.limit === undefined ? 10 : args.limit
+      if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
+        throw new ImageArgsError('limit must be an integer from 1 to 50')
+      }
+      const manifestPath = join(directory, MANIFEST_FILE)
+      let text = ''
+      try {
+        text = await readFile(manifestPath, 'utf8')
+      } catch (error) {
+        if (error?.code !== 'ENOENT') throw error
+        return { directory, entries: [], total: 0 }
+      }
+      const records = []
+      for (const line of text.split(String.fromCharCode(10))) {
+        if (line.trim() === '') continue
+        try {
+          records.push(JSON.parse(line))
+        } catch {
+          // A hand-edited or truncated line must not hide the rest of the ledger.
+        }
+      }
+      const entries = records.slice(-limit).map((record) => {
+        const entry = { kind: record.kind ?? 'image', file: record.file }
+        if (isNonBlankString(record.prompt)) entry.prompt = record.prompt
+        if (isNonBlankString(record.model)) entry.model = record.model
+        if (isNonBlankString(record.createdAt)) entry.createdAt = record.createdAt
+        if (Number.isInteger(record.width)) entry.width = record.width
+        if (Number.isInteger(record.height)) entry.height = record.height
+        if (Number.isInteger(record.bytes)) entry.bytes = record.bytes
+        return entry
+      })
+      const result = { directory, entries, total: records.length }
+      if (records.length > 0) result.manifestPath = manifestPath
+      return result
+    },
+    presentCall() {
+      return { card: 'generic', title: 'List generated files', kind: 'other' }
     },
   })
 

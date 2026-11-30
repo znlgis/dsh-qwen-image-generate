@@ -1,5 +1,19 @@
 # 更新日志
 
+## 1.5.0
+
+- 新增参数 `image_paths`：直接传会话工作区内的本地图片（1~3 个，PNG/JPEG/WebP/GIF），由插件读取并转成 data URL 发送，不必再手工 base64；与 `image_urls` 互斥。
+- 新增参数 `timeout_ms`（5000~600000）：单次生图调用的总预算，覆盖生成与下载两段，不传时沿用配置的 `timeoutMs`。
+- 新增参数 `edit_region`：用 0~1 的分数坐标圈出要改的区域，作为服务端的编辑区域提示；没有参考图时在本地报 `INVALID_ARGS`。
+- 参考图存在且未显式传 `size` 时，按参考图宽高比从内置预设档位中选最接近的（如 16:9 → `1280*720`），并在 `warnings` 说明推导结果，不再一律套用 `1024*1024`。
+- `negative_prompt` 在非 `qwen-image-3.x` 模型上不再是“静默丢弃”：以 `Avoid: <negative_prompt>` 追加到 prompt 末尾发送，并在 `warnings` 里说明。
+- 新增错误码：`QWEN_IMAGE_FORBIDDEN`（401/403，凭据缺失或套餐对所选模型无权限，错误信息列出可用模型）、`QWEN_IMAGE_INPUT_TOO_LARGE`（参考图超过字节或 data URL 字符上限，本地拦截，不浪费计费请求）、`QWEN_IMAGE_BAD_INPUT`（400 中可归因为参考图/输入本身问题的）。
+- 新增配置项 `maxInputBytes`（默认 8 MiB）、`maxInputDataUrlChars`（默认 100000）、`asciiStems`（默认 false）、`allowedSizes`（默认空=不校验）。
+- 新增工具 `qwen_image_list`：读取输出目录的 `.manifest.jsonl`，返回最近条目（新条目排在后面；`kind`/`file`/`prompt`/`model`/`createdAt`/尺寸/字节数），账本不存在时返回空列表。
+- `image_urls` 里的 data URL 也做同样的字符数预检：超过 `maxInputDataUrlChars` 时本地报 `QWEN_IMAGE_INPUT_TOO_LARGE`，不再等到服务端以“参考图数据无效”之类的 400 拒绝；公开链接不受此限，仍原样转发。
+- 新增参考图最小尺寸预检：宽高小于服务端下限 240px 时本地报 `QWEN_IMAGE_BAD_INPUT`（实测 1×1 被 400 拒），`image_paths` 与 `image_urls` 的 data URL 都覆盖；data URL 只解码前缀读尺寸头，不整段解码。
+- 实测约束补进文档：参考图 data URL 约 10 万字符是被服务端接受的量级，再大会以 400 拒绝；参考图下限 240×240；编辑接口是整图重生成而非像素级修补。
+
 ## 1.4.0
 
 - 生图预算拆成生成与下载两段：生成阶段超时后仍会保存已完成并计费的图片；一张都没生成时返回 `QWEN_IMAGE_TIMEOUT`。
