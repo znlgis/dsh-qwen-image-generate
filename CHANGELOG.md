@@ -1,5 +1,23 @@
 # 更新日志
 
+## 1.6.0
+
+无障碍重构与测试体系建立，对外行为零变化。
+
+- 拆分：`index.js` 从 2416 行降到 50 行，实现按职责拆进 `src/`（config / errors / http /
+  media / workspace / ledger / retry / util / image-args / video-args / tools/*）。
+- 重构：三套重试实现收敛成一张策略表（`src/retry.js`）；账本写入收敛成
+  `updatePendingTasks`；扩展名查表；两处空 `catch` 回调改为 `try` 块。
+- 测试：`_offline-test.mjs`（自研 runner）迁移到 `node --test`，并新增模块级单测与
+  属性测试，共 244 个测试、13 个测试文件。
+- 测试锁死"本地能判定的错误绝不发出付费请求"：38 个守卫逐个断言错误码**并且**
+  fetch 调用次数没有增加。
+- 覆盖率门禁：整体行/分支/函数，以及**每个文件**的分支与函数，都钉在 90%。
+  实测行 99.5%、分支 96.0%、函数 97.9%。
+- CI：`_e2e.mjs` 接入 `workflow_dispatch`（真 key 才真跑），并修正 step 级 env 在
+  `if` 求值中不可见导致永远跳过的问题。
+
+
 ## 1.5.0
 
 - 新增参数 `image_paths`：直接传会话工作区内的本地图片（1~3 个，PNG/JPEG/WebP/GIF），由插件读取并转成 data URL 发送，不必再手工 base64；与 `image_urls` 互斥。
