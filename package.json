@@ -17,6 +17,7 @@
     "src/",
     "test/",
     "scripts/check.mjs",
+    "scripts/test.mjs",
     "scripts/coverage.mjs",
     "cordis.patch.yml",
     "locale/*.json",
@@ -29,7 +30,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "test": "node --test \"test/*.test.mjs\"",
+    "test": "node scripts/test.mjs",
     "check": "node scripts/check.mjs",
     "e2e": "node _e2e.mjs",
     "coverage": "node scripts/coverage.mjs"
