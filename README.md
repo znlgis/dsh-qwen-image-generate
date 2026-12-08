@@ -162,12 +162,52 @@
 ## 开发与测试
 
 ```bash
-npm test        # 离线测试：桩掉 fetch 与 ctx 服务，不联网、不消耗额度
-npm run check   # 两个入口文件的语法检查
+npm test          # 离线测试（node --test）：桩掉 fetch 与 ctx 服务，不联网、不消耗额度
+npm run check     # 语法门禁：入口、src/ 与 test/ 逐个 node --check
+npm run coverage  # 覆盖率门禁：行覆盖低于 90% 即失败
+npm run e2e -- --dry-run   # 真实端点：仅校验 key 与两份请求体，不发请求
 ```
 
 测试覆盖参数校验、批量回退、重试预算、输出目录越界、并发命名、pending 任务账本、超时与下载中断等路径；
 CI 在 Node 20/22/24 上跑同一套测试，并用 `npm pack --dry-run` 校验发布内容。
+
+测试分成四组，都在 `test/` 下，由 `node --test` 发现：
+
+| 文件 | 覆盖什么 |
+|---|---|
+| `test/offline.test.mjs` | 54 个端到端场景：桩掉 fetch 与 ctx，跑完整工具调用 |
+| `test/media.test.mjs` | 容器嗅探、像素尺寸、data URL、文件名、尺寸推导的逐分支单测 |
+| `test/workspace.test.mjs` | 会话目录、越界（含符号链接）、唯一命名、manifest、路由判定 |
+| `test/properties.test.mjs` | 20 条属性测试：确定性生成器，不变量对每个样本成立 |
+| `test/media.test.mjs` / `workspace.test.mjs` / `http.test.mjs` / `retry.test.mjs` / `util.test.mjs` / `ledger.test.mjs` / `list.test.mjs` / `video-args.test.mjs` | 模块级单测：把每个分支直接钉住，包括错误码、边界与下限 |
+
+其中一组测试专门锁住"本地能判定的错误绝不发出付费请求"：38 个参数与路径守卫逐个断言
+返回的错误码**并且** fetch 调用次数没有增加——守卫失效时这条断言会先失败，而不是由账单发现。
+`npm run coverage` 把行覆盖、分支覆盖、**以及每个文件的分支覆盖**都钉在 90%；
+目前实测行 99.5%、分支 96.0%、函数 97.9%，全部 15 个模块逐个过线，共 244 个测试。
+`_e2e.mjs` 需要真实 key 与额度，因此只挂在手动触发的 workflow 上（`workflow_dispatch`），
+不在 push 构建里跑。
+
+## 代码结构
+
+```text
+index.js              入口：插件名、注入的服务、apply() 装配三个工具
+src/config.js         默认值、上限与解析后的配置（cordis.patch.yml 按名字覆盖）
+src/errors.js         QwenImageError / ImageArgsError 两种失败形态
+src/http.js           鉴权请求、限长读取、下载、状态码到错误码的映射
+src/media.js          容器嗅探、像素尺寸、文件名格式化
+src/workspace.js      会话目录、越界防护、唯一文件名、JSONL manifest
+src/ledger.js         已计费未完成任务的账本
+src/retry.js          付费步骤的重试策略表
+src/image-args.js     图片工具的参数校验与参考图本地拦截
+src/video-args.js     视频工具的参数校验与任务状态读取
+src/tools/image.js    qwen_image_generate
+src/tools/list.js     qwen_image_list
+src/tools/video.js    qwen_video_generate
+scripts/check.mjs     语法门禁（npm run check，跨平台逐个 node --check）
+```
+
+改动落在一个文件里，而不是在 2400 行的入口里翻找。
 
 ## 接口参考
 

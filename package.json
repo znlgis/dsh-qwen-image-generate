@@ -15,22 +15,24 @@
   "files": [
     "index.js",
     "src/",
+    "test/",
     "scripts/check.mjs",
+    "scripts/coverage.mjs",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
     "README.md",
     "CHANGELOG.md",
-    "LICENSE",
-    "_offline-test.mjs"
+    "LICENSE"
   ],
   "engines": {
     "node": ">=20"
   },
   "scripts": {
-    "test": "node _offline-test.mjs",
+    "test": "node --test \"test/*.test.mjs\"",
     "check": "node scripts/check.mjs",
-    "e2e": "node _e2e.mjs"
+    "e2e": "node _e2e.mjs",
+    "coverage": "node scripts/coverage.mjs"
   },
   "keywords": [
     "deepseek-harness",
