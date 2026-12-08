@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Real, billed calls are never part of a push build: a maintainer triggers them
+  # and the repository supplies the key. Without the secret the dry run still
+  # validates the key plumbing and both payloads.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -23,3 +27,25 @@ jobs:
       - run: npm test
       - run: npm run check
       - run: npm pack --dry-run
+      # Branch coverage is only reported by Node 22+, so the gate runs once.
+      - if: matrix.node-version == 24
+        run: npm run coverage
+
+  e2e:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    # Job-level env, so the step conditions below can see whether a key exists:
+    # a step's own env is applied after its `if` is evaluated.
+    env:
+      DASHSCOPE_API_KEY: ${{ secrets.DASHSCOPE_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - if: env.DASHSCOPE_API_KEY == ''
+        run: echo "::warning::DASHSCOPE_API_KEY is not configured; the live e2e calls were skipped."
+      - if: env.DASHSCOPE_API_KEY != ''
+        run: node _e2e.mjs --dry-run
+      - if: env.DASHSCOPE_API_KEY != ''
+        run: node _e2e.mjs
