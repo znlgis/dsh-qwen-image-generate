@@ -14,6 +14,8 @@
   },
   "files": [
     "index.js",
+    "src/",
+    "scripts/check.mjs",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
@@ -27,7 +29,7 @@
   },
   "scripts": {
     "test": "node _offline-test.mjs",
-    "check": "node --check index.js && node --check _offline-test.mjs && node --check _e2e.mjs",
+    "check": "node scripts/check.mjs",
     "e2e": "node _e2e.mjs"
   },
   "keywords": [
