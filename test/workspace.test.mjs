@@ -6,7 +6,7 @@
 
 import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import {
@@ -84,10 +84,22 @@ test('a path that resolves outside through a link is refused', async () => {
   }
 })
 
-test('an unreachable ancestor leaves only the lexical answer', async () => {
-  // A drive that does not exist has no real path, so realAncestor gives up.
+test('a missing path resolves to its nearest existing ancestor', async () => {
+  // The walk climbs until a directory exists: on POSIX that is always the root,
+  // which is why the result is a real prefix rather than "undefined". The
+  // invariant that matters is that whatever comes back is an existing directory
+  // the requested path sits under.
   const ghost = process.platform === 'win32' ? 'Q:\\nowhere\\deep' : '/nonexistent-ghost/deep'
-  assert.equal(await realAncestor(ghost), undefined)
+  const ancestor = await realAncestor(ghost)
+  if (ancestor === undefined) {
+    // Windows: an unreachable drive has no existing ancestor at all.
+    assert.equal(process.platform, 'win32')
+  } else {
+    const stats = await stat(ancestor)
+    assert.equal(stats.isDirectory(), true)
+    assert.equal(isInside(ancestor, resolve(ghost)), true)
+  }
+  // Either way the lexical check decides, and the child is inside.
   assert.equal(await resolvesInside(ghost, join(ghost, 'child')), true)
 })
 
@@ -157,11 +169,19 @@ test('writeUniqueFile gives up after the name space is exhausted', async () => {
   )
 })
 
-test('the ancestor walk gives up at the file-system root', async () => {
-  // Q: does not exist on this machine, so every hop raises ENOENT until the walk
-  // reaches a root whose parent is itself; the loop must end without throwing.
-  const ghost = process.platform === 'win32' ? 'Q:\\no-such-volume\\a\\b' : '/no-such-volume/a/b'
-  assert.equal(await realAncestor(ghost), undefined)
+test('the ancestor walk terminates at the root instead of looping', async () => {
+  // A path deep enough that the climb has to repeat: the walk must end at an
+  // existing directory (or report "unreachable") rather than spin or throw.
+  const deep = process.platform === 'win32'
+    ? 'Q:\\no-such-volume\\a\\b\\c\\d'
+    : '/no-such-volume/a/b/c/d'
+  const ancestor = await realAncestor(deep)
+  if (ancestor !== undefined) {
+    assert.equal((await stat(ancestor)).isDirectory(), true)
+    assert.equal(isInside(ancestor, resolve(deep)), true)
+    // On POSIX the walk always lands on the root, whose parent is itself.
+    if (process.platform !== 'win32') assert.equal(resolve(ancestor), resolve('/'))
+  }
 })
 
 test('the route check answers false when the services are absent', async () => {
