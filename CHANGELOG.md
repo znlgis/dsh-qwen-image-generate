@@ -1,5 +1,24 @@
 # 更新日志
 
+## 1.7.0
+
+适配 DeepSeek Harness 0.3.0-rc.1 的工具截止时间模型，对外行为只改超时语义。
+
+- 版本声明：`package.json` 新增 `engines.dsh: ^0.3.0-rc.1`。DSH 从 0.3 起按工具
+  定义上声明的 `timeoutMs` 装配协作式截止时间（未声明的工具没有截止时间，宿主不再有
+  统一的 120 秒上限），因此这一版必须在 0.3 及以上运行；更早的 DSH 请继续用 1.6.0。
+- 三个工具都声明了宿主截止时间并覆盖自身允许的最长调用：`qwen_image_generate` 取
+  `max(timeoutMs, 600000)` 加下载与收尾余量，`qwen_video_generate` 取提交、`wait_seconds`
+  上限（1800 秒）与下载重试之和，`qwen_image_list` 取 30 秒。截止时间只会兜底卡死的调用，
+  合法调用仍由插件自己的预算先结束，付费结果不会因为宿主截断而丢。
+- 删除了 `HOST_DEFAULT_TIMEOUT_MS`（120 秒）这一前提：它随 0.3 的全局超时一起失效。
+  `timeout_ms` 超过配置默认值、`wait_seconds` 超过 `videoWaitMs` 时仍会给出 `warnings`，
+  但说法改为「这一轮会等更久」，不再声称宿主会杀掉调用。
+- `timeout_ms` 与 `wait_seconds` 的上限改为共享常量（`MAX_IMAGE_TIMEOUT_MS` /
+  `MAX_VIDEO_WAIT_SECONDS`），与声明的截止时间由同一处推导，避免两边漂移。
+- 新增 `test/deadline.test.mjs`：断言每个工具都声明了正整数截止时间、截止时间高于其参数
+  允许的最长窗口、参数上限与截止时间同向变化。共 251 个测试。
+
 ## 1.6.0
 
 无障碍重构与测试体系建立，对外行为零变化。
