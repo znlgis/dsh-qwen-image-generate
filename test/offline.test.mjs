@@ -736,11 +736,11 @@ const impatientSubmit = makePlugin({ videoTimeoutMs: 300 })
 const slowSubmit = await attempt(impatientSubmit.qwen_video_generate, { prompt: 'slow submit', wait_seconds: 1 })
 expect('submission timeout reports an unknown-state code', slowSubmit.error?.code, 'QWEN_VIDEO_SUBMIT_UNKNOWN')
 })
-test("video tool: waiting past the host default is flagged", async () => {
-// --- video tool: waiting past the host default is flagged -----------------
-const overHostWait = await registered.qwen_video_generate.execute({ prompt: 'wait warning check', wait_seconds: 600 }, exec)
-expect('over-host wait gets an advisory warning', Array.isArray(overHostWait.warnings)
-  && overHostWait.warnings.some((warning) => warning.includes('wait_seconds')), true)
+test("video tool: waiting past the configured default is flagged", async () => {
+// --- video tool: waiting past the configured default is flagged -----------
+const overDefaultWait = await registered.qwen_video_generate.execute({ prompt: 'wait warning check', wait_seconds: 600 }, exec)
+expect('a wait above the configured default gets an advisory warning', Array.isArray(overDefaultWait.warnings)
+  && overDefaultWait.warnings.some((warning) => warning.includes('wait_seconds')), true)
 })
 test("image tool: image_paths reads workspace files into data URLs", async () => {
 // --- image tool: image_paths reads workspace files into data URLs ---------

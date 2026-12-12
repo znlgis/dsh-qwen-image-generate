@@ -7,7 +7,7 @@
 
 import { readFile } from 'node:fs/promises'
 import { isAbsolute, resolve as resolvePath } from 'node:path'
-import { KNOWN_MODELS, MAX_IMAGES_PER_CALL, MIN_REFERENCE_SIDE } from './config.js'
+import { KNOWN_MODELS, MAX_IMAGES_PER_CALL, MAX_IMAGE_TIMEOUT_MS, MIN_REFERENCE_SIDE } from './config.js'
 import { ImageArgsError, QwenImageError, tooSmallError } from './errors.js'
 import { dataUrlDimensions, dataUrlOf, imageDimensionsOf, sanitizeFileStem, sniffMediaType } from './media.js'
 import { isNonBlankString } from './util.js'
@@ -100,8 +100,8 @@ export function parseArgs(args, config) {
   const rawTimeout = args.timeout_ms
   let timeoutMs
   if (rawTimeout !== undefined) {
-    if (!Number.isInteger(rawTimeout) || rawTimeout < 5_000 || rawTimeout > 600_000) {
-      throw new ImageArgsError('timeout_ms must be an integer from 5000 to 600000 milliseconds')
+    if (!Number.isInteger(rawTimeout) || rawTimeout < 5_000 || rawTimeout > MAX_IMAGE_TIMEOUT_MS) {
+      throw new ImageArgsError('timeout_ms must be an integer from 5000 to ' + MAX_IMAGE_TIMEOUT_MS + ' milliseconds')
     }
     timeoutMs = rawTimeout
   }

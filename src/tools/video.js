@@ -7,7 +7,7 @@
  */
 
 import { mkdir } from 'node:fs/promises'
-import { HOST_DEFAULT_TIMEOUT_MS, KNOWN_VIDEO_MODELS, MAX_QUERY_FAILURES, MAX_UNKNOWN_POLLS, VIDEO_DOWNLOAD_BUDGET_MS, VIDEO_MEDIA_TYPES, VIDEO_RATIOS, VIDEO_RESOLUTIONS, VIDEO_SUBMIT_BUDGET_MS } from '../config.js'
+import { KNOWN_VIDEO_MODELS, MAX_QUERY_FAILURES, MAX_UNKNOWN_POLLS, MAX_VIDEO_WAIT_SECONDS, VIDEO_DOWNLOAD_BUDGET_MS, VIDEO_MEDIA_TYPES, VIDEO_RATIOS, VIDEO_RESOLUTIONS, VIDEO_SUBMIT_BUDGET_MS, videoToolTimeoutMs } from '../config.js'
 import { QwenImageError } from '../errors.js'
 import { downloadVideo, queryVideoTask, resolveApiKey, submitVideoTask } from '../http.js'
 import { forgetPendingTask, readPendingTasks, rememberPendingTask } from '../ledger.js'
@@ -23,8 +23,8 @@ export function registerVideoTool(ctx, config) {
     name: 'qwen_video_generate',
     description: 'Generate a short video from a text prompt (and optionally first-frame, last-frame, or reference media) '
       + 'with the Qwen Token Plan video models (wan3.0-video by default). Submission is asynchronous: this call polls for '
-      + 'up to wait_seconds (default ' + Math.floor(config.videoWaitMs / 1000) + 's, chosen to fit inside the host default '
-      + 'tool timeout) and returns status "pending" with a task_id when the render is still running — call it again with '
+      + 'up to wait_seconds (default ' + Math.floor(config.videoWaitMs / 1000) + 's; the tool declares a host deadline that '
+      + 'covers the whole accepted range) and returns status "pending" with a task_id when the render is still running — call it again with '
       + 'that task_id to keep waiting and download the finished MP4. A pending result has no video field, only taskId and '
       + 'message; submitted ids are also listed in .pending-tasks.json in the output directory. Rendering usually takes '
       + 'between one and several minutes.',
@@ -92,8 +92,8 @@ export function registerVideoTool(ctx, config) {
         },
         wait_seconds: {
           type: 'integer',
-          description: 'How long this call keeps polling before returning a pending task id. Defaults to '
-            + Math.floor(config.videoWaitMs / 1000) + ' seconds.',
+          description: 'How long this call keeps polling before returning a pending task id, 1 to ' + MAX_VIDEO_WAIT_SECONDS
+            + '. Defaults to ' + Math.floor(config.videoWaitMs / 1000) + ' seconds; the declared host deadline covers the whole range.',
         },
         output_dir: {
           type: 'string',
@@ -168,6 +168,10 @@ export function registerVideoTool(ctx, config) {
         : { paths: [value.video.path] }),
     },
     isConcurrencySafe: () => true,
+    // One call can wait out a whole render, so the declared deadline spans the
+    // longest wait this tool accepts plus submission and download: the plugin
+    // always reports before the host could cut the call short.
+    timeoutMs: videoToolTimeoutMs(config),
     async execute(args, exec) {
       const options = parseVideoArgs(args, config)
       const apiKey = await resolveApiKey(ctx, config.apiKeyEnv)
@@ -177,8 +181,10 @@ export function registerVideoTool(ctx, config) {
       videoTaskUrl(config.videoBaseUrl, 'probe')
 
       const warnings = []
-      if (options.waitSeconds * 1000 > HOST_DEFAULT_TIMEOUT_MS) {
-        warnings.push('wait_seconds is longer than the host default per-call timeout (' + Math.round(HOST_DEFAULT_TIMEOUT_MS / 1000) + 's); if the host kills this call, resume with the task_id it returned instead of resubmitting.')
+      // The declared deadline covers the whole accepted range, so a long wait is
+      // honoured; the cost is a turn that blocks for it.
+      if (options.waitSeconds * 1000 > config.videoWaitMs) {
+        warnings.push('wait_seconds (' + options.waitSeconds + 's) is longer than the configured default (' + Math.floor(config.videoWaitMs / 1000) + 's), so this turn blocks until the render finishes or the wait ends; a smaller wait_seconds answers sooner and resumes with the task_id.')
       }
       const ledger = await readPendingTasks(directory)
       const recorded = options.taskId === undefined ? undefined : ledger[options.taskId]

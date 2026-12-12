@@ -7,7 +7,7 @@
 
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { MANIFEST_FILE } from '../config.js'
+import { LIST_TIMEOUT_MS, MANIFEST_FILE } from '../config.js'
 import { ImageArgsError } from '../errors.js'
 import { isNonBlankString } from '../util.js'
 import { outputDirectory } from '../workspace.js'
@@ -74,6 +74,9 @@ export function registerListTool(ctx, config) {
       presentationMeta: (_args, value) => ({ paths: value.entries.map((entry) => entry.file) }),
     },
     isConcurrencySafe: () => true,
+    // One local ledger read: the declared deadline only guards a stuck
+    // filesystem, never a legitimate call.
+    timeoutMs: LIST_TIMEOUT_MS,
     async execute(args, exec) {
       const directory = await outputDirectory(ctx, config.outputDir, args?.output_dir, exec, 'qwen-images')
       const limit = args?.limit === undefined ? 10 : args.limit

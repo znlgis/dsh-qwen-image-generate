@@ -30,9 +30,10 @@ export const DEFAULT_VIDEO_TIMEOUT_MS = 180_000
 export const DEFAULT_VIDEO_POLL_INTERVAL_MS = 5_000
 
 /**
- * Default poll window. Kept below the host's default 120 s per-call timeout: a
- * window longer than the host allows leaves the task running (and billed) while
- * the process is killed mid-poll and the task id is lost with it.
+ * Default poll window. The tool declares a deadline that covers the longest
+ * window it accepts, so a long render is not severed mid-poll with the task id
+ * lost; this default just keeps the usual answer prompt, returning the task id
+ * to resume instead of blocking the turn until the render finishes.
  */
 export const DEFAULT_VIDEO_WAIT_MS = 90_000
 
@@ -82,11 +83,11 @@ export const SIZE_PRESETS = [
 ]
 
 /**
- * Whole-call budget for one image request batch. Kept under the host's default
- * 120 s per-call timeout: a budget the host outlives means the call is killed
- * before this plugin can report anything, and a synchronous image request has
- * no task id to resume, so a paid result is simply lost. A slice of it is
- * reserved for downloading images the generation phase already paid for.
+ * Whole-call budget for one image request batch. A synchronous request has no
+ * task id to resume, so the budget is what keeps a paid result from being lost:
+ * the plugin reports its own timeout while the host deadline, declared from
+ * {@link imageToolTimeoutMs}, stays above every window the tool accepts. A slice
+ * of the budget is reserved for downloading images already generated and billed.
  */
 export const DEFAULT_TIMEOUT_MS = 110_000
 
@@ -114,11 +115,24 @@ export const DEFAULT_MAX_IMAGE_BYTES = 64 * 1024 * 1024
 
 export const DEFAULT_MAX_VIDEO_BYTES = 512 * 1024 * 1024
 
-/** Submission budget: creating a task is quick and must not outlive the host's kill window. */
+/** Submission budget: creating a task is quick, so its failure mode stays a clean timeout. */
 export const VIDEO_SUBMIT_BUDGET_MS = 60_000
 
-/** The host's default per-call timeout, used only for an advisory warning. */
-export const HOST_DEFAULT_TIMEOUT_MS = 120_000
+/**
+ * Largest per-call image budget a caller may ask for through `timeout_ms`. The
+ * declared tool deadline is derived from it, so the two must move together:
+ * a smaller deadline would let the host cut a call this tool still accepts.
+ */
+export const MAX_IMAGE_TIMEOUT_MS = 600_000
+
+/** Longest `wait_seconds` the video tool accepts. */
+export const MAX_VIDEO_WAIT_SECONDS = 1_800
+
+/** Headroom on the declared deadline for process, filesystem and attachment work. */
+export const DEADLINE_SLACK_MS = 60_000
+
+/** Declared deadline for `qwen_image_list`: one local manifest read. */
+export const LIST_TIMEOUT_MS = 30_000
 
 /** Hard cap on images one call may produce, whatever the parameter shape. */
 export const MAX_IMAGES_PER_CALL = 6
@@ -195,6 +209,40 @@ export const MAX_UNKNOWN_POLLS = 6
 
 /** Cap on one retry wait, whatever the service hints. */
 export const MAX_RETRY_DELAY_MS = 30_000
+
+/**
+ * The host deadline `qwen_image_generate` declares, in milliseconds.
+ *
+ * DSH arms a cooperative deadline per tool call only when the definition declares
+ * `timeoutMs`; a definition without one is never cut off. The value therefore
+ * covers the largest window the tool itself allows — an explicit `timeout_ms`, or
+ * the configured budget — plus the download phase, so a call doing paid work is
+ * never severed by the host before the plugin can report its own result.
+ *
+ * @param config - the resolved plugin configuration.
+ * @returns the deadline to declare on the tool definition.
+ */
+export function imageToolTimeoutMs(config) {
+  return Math.max(config.timeoutMs, MAX_IMAGE_TIMEOUT_MS) + DOWNLOAD_CEILING_MS + DEADLINE_SLACK_MS
+}
+
+/**
+ * The host deadline `qwen_video_generate` declares, in milliseconds: submission,
+ * the longest wait the tool accepts, one poll interval of scheduling slack on
+ * each side, the download retries and their back-off. Much longer than the image
+ * deadline because one call can wait out a whole render, which is why it is
+ * derived from the accepted maximum rather than from the configured default.
+ *
+ * @param config - the resolved plugin configuration.
+ * @returns the deadline to declare on the tool definition.
+ */
+export function videoToolTimeoutMs(config) {
+  const submit = Math.min(config.videoTimeoutMs, VIDEO_SUBMIT_BUDGET_MS)
+  const wait = Math.max(config.videoWaitMs, MAX_VIDEO_WAIT_SECONDS * 1_000)
+  const download = MAX_VIDEO_DOWNLOAD_ATTEMPTS * Math.min(config.videoTimeoutMs, VIDEO_DOWNLOAD_BUDGET_MS)
+    + (MAX_VIDEO_DOWNLOAD_ATTEMPTS - 1) * MAX_RETRY_DELAY_MS
+  return submit + wait + config.videoPollIntervalMs * 2 + download + DEADLINE_SLACK_MS
+}
 
 /** Resolved plugin configuration after defaults. */
 export function resolveConfig(raw) {

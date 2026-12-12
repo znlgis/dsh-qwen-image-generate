@@ -10,7 +10,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply } from '../index.js'
-import { MAX_PROMPT_CHARS, HOST_DEFAULT_TIMEOUT_MS } from '../src/config.js'
+import { DEFAULT_TIMEOUT_MS, MAX_PROMPT_CHARS } from '../src/config.js'
 
 const root = await mkdtemp(join(tmpdir(), 'qwen-image-tool-'))
 const realFetch = globalThis.fetch
@@ -58,12 +58,12 @@ const oneImage = (source = 'https://cdn/a.png') => ({
   output: { rewrite_status: 'not_use', choices: [{ message: { content: [{ image: source }] } }] },
 })
 
-test('an over-long timeout budget is reported without being rejected', async () => {
+test('a budget above the configured default is reported without being rejected', async () => {
   const { tools } = await makeTools('budget')
   serve(() => oneImage())
-  const result = await tools.qwen_image_generate.execute({ prompt: 'a cat', timeout_ms: HOST_DEFAULT_TIMEOUT_MS + 60_000 }, exec)
+  const result = await tools.qwen_image_generate.execute({ prompt: 'a cat', timeout_ms: DEFAULT_TIMEOUT_MS + 60_000 }, exec)
   assert.equal(Array.isArray(result.warnings), true)
-  assert.equal(result.warnings.some((warning) => warning.includes('longer than the host default')), true)
+  assert.equal(result.warnings.some((warning) => warning.includes('longer than the configured default')), true)
 })
 
 test('a single over-long prompt is warned about', async () => {

@@ -5,7 +5,7 @@
  * @module dsh-qwen-image/video-args
  */
 
-import { IMAGE_RETRY_DELAY_MS, KNOWN_VIDEO_MODELS, MAX_RETRY_DELAY_MS, MAX_VIDEO_DOWNLOAD_ATTEMPTS, VIDEO_MEDIA_TYPES, VIDEO_RATIOS, VIDEO_RESOLUTIONS, VIDEO_SUBMIT_SUFFIX } from './config.js'
+import { IMAGE_RETRY_DELAY_MS, KNOWN_VIDEO_MODELS, MAX_RETRY_DELAY_MS, MAX_VIDEO_DOWNLOAD_ATTEMPTS, MAX_VIDEO_WAIT_SECONDS, VIDEO_MEDIA_TYPES, VIDEO_RATIOS, VIDEO_RESOLUTIONS, VIDEO_SUBMIT_SUFFIX } from './config.js'
 import { ImageArgsError, QwenImageError } from './errors.js'
 import { isAbortError, isNonBlankString, sleep } from './util.js'
 
@@ -59,8 +59,8 @@ export function parseVideoArgs(args, config) {
     throw new ImageArgsError('seed must be -1 or an integer from 0 to 2147483647')
   }
   const waitSeconds = args.wait_seconds === undefined ? Math.floor(config.videoWaitMs / 1000) : args.wait_seconds
-  if (!Number.isInteger(waitSeconds) || waitSeconds < 1 || waitSeconds > 1800) {
-    throw new ImageArgsError('wait_seconds must be an integer from 1 to 1800')
+  if (!Number.isInteger(waitSeconds) || waitSeconds < 1 || waitSeconds > MAX_VIDEO_WAIT_SECONDS) {
+    throw new ImageArgsError('wait_seconds must be an integer from 1 to ' + MAX_VIDEO_WAIT_SECONDS)
   }
   return {
     taskId,

@@ -7,7 +7,7 @@
 
 import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
-import { DOWNLOAD_CEILING_MS, DOWNLOAD_FLOOR_MS, DOWNLOAD_RESERVE_MS, HOST_DEFAULT_TIMEOUT_MS, IMAGE_BATCH_CONCURRENCY, KNOWN_MODELS, MANIFEST_FILE, MAX_PROMPT_CHARS } from '../config.js'
+import { DOWNLOAD_CEILING_MS, DOWNLOAD_FLOOR_MS, DOWNLOAD_RESERVE_MS, IMAGE_BATCH_CONCURRENCY, KNOWN_MODELS, MANIFEST_FILE, MAX_IMAGE_TIMEOUT_MS, MAX_PROMPT_CHARS, imageToolTimeoutMs } from '../config.js'
 import { QwenImageError, abortError } from '../errors.js'
 import { downloadImage, imageEntriesOf, requestGeneration, resolveApiKey } from '../http.js'
 import { isBatchCountRejected, parseArgs, resolveReferenceImages } from '../image-args.js'
@@ -86,7 +86,7 @@ export function registerImageTool(ctx, config) {
         },
         timeout_ms: {
           type: 'integer',
-          description: 'Budget for this one call in milliseconds, 5000 to 600000; overrides the configured timeoutMs. Values above the host per-call timeout are reported in warnings.',
+          description: 'Budget for this one call in milliseconds, 5000 to ' + MAX_IMAGE_TIMEOUT_MS + '; overrides the configured timeoutMs. The tool declares a host deadline that covers this whole range, so a longer budget is honoured rather than severed.',
         },
         seed: {
           type: 'integer',
@@ -173,6 +173,10 @@ export function registerImageTool(ctx, config) {
       presentationMeta: (_args, value) => ({ paths: value.images.map((image) => image.path) }),
     },
     isConcurrencySafe: () => true,
+    // The host arms a deadline only for a definition that declares one, and it
+    // sits above every budget this tool accepts so the plugin's own reporting
+    // wins: a paid image is not lost to a host-side cut.
+    timeoutMs: imageToolTimeoutMs(config),
     async execute(args, exec) {
       const options = parseArgs(args, config)
       const apiKey = await resolveApiKey(ctx, config.apiKeyEnv)
@@ -190,8 +194,10 @@ export function registerImageTool(ctx, config) {
       // is warned about rather than silently accepted.
       const budget = options.timeoutMs ?? config.timeoutMs
       const warnings = []
-      if (budget > HOST_DEFAULT_TIMEOUT_MS) {
-        warnings.push('timeout_ms is longer than the host default per-call timeout (' + Math.round(HOST_DEFAULT_TIMEOUT_MS / 1000) + 's); if the host kills this call, split the batch instead of retrying blindly.')
+      // The declared deadline covers the whole accepted range, so a long budget
+      // is honoured; the cost is a turn that waits that long for an answer.
+      if (budget > config.timeoutMs) {
+        warnings.push('timeout_ms (' + Math.round(budget / 1000) + 's) is longer than the configured default (' + Math.round(config.timeoutMs / 1000) + 's), so this turn waits longer for an answer; split the batch instead when several images are wanted.')
       }
       // Local reference images become data URLs here, so the payload ceiling the
       // service enforces is checked before a billed request is sent.
