@@ -1,5 +1,24 @@
 # 更新日志
 
+## 1.8.0
+
+适配 DeepSeek Harness 0.4.0-rc.1，对外行为与工具接口不变。
+
+- 版本声明：`engines.dsh` 从 `^0.3.0-rc.1` 改为 `^0.4.0-rc.1`，`package.json` 版本升到 1.8.0。
+  0.4.0-rc.1 启动时会以 `incompatible-version` 跳过声明 `^0.3.0-rc.1` 的 1.7.0，升级后才会重新挂载三个工具；
+  0.3.x 用户请继续使用 1.7.0（兼容 0.3.0-rc.1 及以上的 0.3 系列），更早版本仍用 1.6.0。
+- 对照 0.3.0-rc.1 与 0.4.0-rc.1 的宿主契约，插件用到的 `ctx.tools.register()`（含 `output.schema`、
+  `output.render`、`presentationMeta`、`presentCall`、`isConcurrencySafe`、`timeoutMs`）、`workingDirectory.ensure()`、
+  `session.requestHeader()`、`llm.resolveModelInfo()`、`credentials.resolve()` 与 `attachments.saveImage()` 均未变，
+  无需改运行时代码；0.4 Web 端改由 `tool.call.toolview` 渲染工具卡片，保留的 `presentCall()` 仍为可选契约。
+- 在隔离的 0.4.0-rc.1 profile（临时 `DSH_HOME`，不碰现有用户 profile）中实测：bundle 被正常组合，
+  `qwen_image_generate`、`qwen_image_list`、`qwen_video_generate` 全部注册可见，并通过宿主注册时的输出 schema
+  与 `timeoutMs` 校验；截止时间仍为 `690000` / `30000` / `2170000` ms。未调用付费生成接口，
+  输出值校验与实际生成调用不在本次离线验证范围内；也未修改已安装的 profile 副本。
+- 新增 `test/manifest.test.mjs`：锁定版本号与 `engines.dsh`，并校验 bundle patch、运行时与 locale/icon 导出和打包清单。
+- 文档补充 0.4 执行主机限制：插件未声明 `host`，绑定到非本地执行主机的会话调用时会被宿主以 `HOST_UNSUPPORTED` 拒绝，
+  本地会话不受影响。
+
 ## 1.7.0
 
 适配 DeepSeek Harness 0.3.0-rc.1 的工具截止时间模型，对外行为只改超时语义。
